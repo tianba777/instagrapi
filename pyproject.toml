@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "instagrapi"
-version = "2.8.1"
+version = "2.18.7"
 authors = [
     {name = "Mark Subzeroid", email = "143403577+subzeroid@users.noreply.github.com"}
 ]
@@ -51,12 +51,12 @@ keywords = [
     "instagram-note",
 ]
 dependencies = [
-    "requests==2.34.2",
-    "PySocks==1.7.1",
+    "requests>=2.34.2,<3",
+    "PySocks>=1.7.1,<2",
     "pydantic==2.12.5; sys_platform == 'android'",
     "pydantic>=2.12.5,<2.14; sys_platform != 'android'",
-    "Pillow==12.2.0",
-    "pycryptodomex==3.23.0",
+    "Pillow>=12.2.0,<13",
+    "pycryptodomex>=3.23.0,<4",
 ]
 
 [project.urls]
@@ -88,17 +88,17 @@ test = [
     "mike==2.2.0",
     # mike implicitly imports pkg_resources from setuptools — see
     # https://github.com/jimporter/mike/issues/148
-    "setuptools==82.0.1",
+    "setuptools==83.0.0",
     "markdown-include==0.8.1",
     "mkdocs-material==9.7.6",
-    "mkdocstrings[python]==1.0.4",
+    "mkdocstrings[python]==1.0.5",
     "numpy>=1.25.0",
     "pre-commit==4.6.0",
     "proglog<=1.0.0",
     "pytest-xdist==3.8.0",
-    "pytest==9.0.3",
+    "pytest==9.1.1",
     "python-dotenv>=0.10",
-    "ruff==0.15.15",
+    "ruff==0.15.21",
 ]
 
 [tool.setuptools]

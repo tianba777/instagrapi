@@ -2,7 +2,7 @@ import json
 import logging
 from copy import deepcopy
 from json.decoder import JSONDecodeError
-from typing import Dict, List, Tuple
+from typing import Dict, Iterator, List, Literal, Optional, Sequence, Tuple, Union
 
 from requests.exceptions import RequestException
 
@@ -24,24 +24,26 @@ from instagrapi.extractors import (
     extract_user_short,
     extract_user_v1,
 )
-from instagrapi.types import About, Guide, Relationship, RelationshipShort, User, UserShort
+from instagrapi.mixins.public import PUBLIC_WEB_APP_ID, PUBLIC_WEB_ASBD_ID
+from instagrapi.types import About, AddressBookContact, Guide, Relationship, RelationshipShort, User, UserShort
+from instagrapi.utils.iterators import iter_paginated
 from instagrapi.utils.serialization import dumps, json_value
 
 MAX_USER_COUNT = 200
 INFO_FROM_MODULES = ("self_profile", "feed_timeline", "reel_feed_timeline")
 FOLLOWERS_ORDERS = ("date_followed_latest", "date_followed_earliest")
 USER_WEB_PROFILE_DOC_ID = "26762473490008061"
+USER_INFO_V2_DOC_ID = "25980296051578533"
+USER_INFO_BY_USERNAME_V2_DOC_ID = "26347858941511777"
+ADDRESS_BOOK_DEFAULT_INCLUDE = ("extra_display_name", "thumbnails")
+USER_REPORT_REASONS = {"spam": ("ig_report_account", "ig_its_inappropriate", "ig_spam_v3")}
 
 logger = logging.getLogger(__name__)
 
-try:
-    from typing import Literal
-
-    INFO_FROM_MODULE = Literal[INFO_FROM_MODULES]
-    FOLLOWERS_ORDER = Literal[FOLLOWERS_ORDERS]
-except Exception:
-    INFO_FROM_MODULE = str
-    FOLLOWERS_ORDER = str
+INFO_FROM_MODULE = Literal["self_profile", "feed_timeline", "reel_feed_timeline"]
+FOLLOWERS_ORDER = Literal["date_followed_latest", "date_followed_earliest"]
+USER_REPORT_REASON = Literal["spam"]
+UserBlockSurface = Literal["profile", "direct_thread_info"]
 
 
 class UserMixin:
@@ -59,6 +61,25 @@ class UserMixin:
     @staticmethod
     def _normalize_username(username: str) -> str:
         return str(username).strip().lstrip("@").strip().lower()
+
+    def _has_private_auth(self) -> bool:
+        return bool(getattr(self, "authorization", "") or getattr(self, "sessionid", ""))
+
+    def _user_info_by_username_public(self, username: str) -> User:
+        try:
+            return self.user_info_by_username_gql(username)
+        except ClientLoginRequired as e:
+            if not self.inject_sessionid_to_public():
+                raise e
+            return self.user_info_by_username_gql(username)
+
+    def _user_info_public(self, user_id: str) -> User:
+        try:
+            return self.user_info_gql(user_id)
+        except ClientLoginRequired as e:
+            if not self.inject_sessionid_to_public():
+                raise e
+            return self.user_info_gql(user_id)
 
     def user_id_from_username(self, username: str) -> str:
         """
@@ -191,11 +212,15 @@ class UserMixin:
         1903424587 -> 'example'
         """
         user_id = str(user_id)
+        if self._has_private_auth():
+            try:
+                return self.user_info_v1(user_id).username
+            except ClientError:
+                return self.username_from_user_id_gql(user_id)
         try:
-            username = self.username_from_user_id_gql(user_id)
+            return self.username_from_user_id_gql(user_id)
         except ClientError:
-            username = self.user_info_v1(user_id).username
-        return username
+            return self.user_info_v1(user_id).username
 
     def user_info_by_username_gql(self, username: str) -> User:
         """
@@ -217,7 +242,7 @@ class UserMixin:
             "X-Requested-With": "XMLHttpRequest",
             "Sec-Ch-Prefers-Color-Scheme": "dark",
             "Sec-Ch-Ua-Platform": '"Linux"',
-            "X-Ig-App-Id": "936619743392459",
+            "X-Ig-App-Id": PUBLIC_WEB_APP_ID,
             "Sec-Ch-Ua-Model": '""',
             "Sec-Ch-Ua-Mobile": "?0",
             "User-Agent": (
@@ -226,7 +251,7 @@ class UserMixin:
                 "Chrome/122.0.6261.112 Safari/537.36"
             ),
             "Accept": "*/*",
-            "X-Asbd-Id": "129477",
+            "X-Asbd-Id": PUBLIC_WEB_ASBD_ID,
             "Sec-Fetch-Site": "same-origin",
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Dest": "empty",
@@ -262,7 +287,7 @@ class UserMixin:
             "__relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider": False,
         }
         self._inject_sessionid_for_v2_gql()
-        data = self.public_doc_id_graphql_request("25980296051578533", variables)
+        data = self.public_doc_id_graphql_request(USER_INFO_V2_DOC_ID, variables)
         user_data = (data or {}).get("user")
         if user_data is None:
             raise UserNotFound("User not found", user_id=user_id)
@@ -274,7 +299,9 @@ class UserMixin:
         """
         username = self._normalize_username(username)
         self._inject_sessionid_for_v2_gql()
-        data = self.public_doc_id_graphql_request("26347858941511777", {"hasQuery": True, "query": username})
+        data = self.public_doc_id_graphql_request(
+            USER_INFO_BY_USERNAME_V2_DOC_ID, {"hasQuery": True, "query": username}
+        )
         users = ((data or {}).get("xdt_api__v1__fbsearch__non_profiled_serp") or {}).get("users") or []
         for user in users:
             if (user.get("username") or "").lower() == username:
@@ -338,22 +365,25 @@ class UserMixin:
         """
         username = self._normalize_username(username)
         if not use_cache or username not in self._usernames_cache:
-            try:
+            if self._has_private_auth():
                 try:
-                    user = self.user_info_by_username_gql(username)
-                except ClientLoginRequired as e:
-                    if not self.inject_sessionid_to_public():
-                        raise e
-                    user = self.user_info_by_username_gql(username)  # retry
-            except Exception as e:
-                if isinstance(e, RequestException):
-                    self.logger.warning(
-                        "Public user lookup failed, falling back to private API: %s",
-                        e,
-                    )
-                elif not isinstance(e, ClientError):
-                    self.logger.exception(e)  # Register unknown error
-                user = self.user_info_by_username_v1(username)
+                    user = self.user_info_by_username_v1(username)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)
+                    user = self._user_info_by_username_public(username)
+            else:
+                try:
+                    user = self._user_info_by_username_public(username)
+                except Exception as e:
+                    if isinstance(e, RequestException):
+                        self.logger.warning(
+                            "Public user lookup failed, falling back to private API: %s",
+                            e,
+                        )
+                    elif not isinstance(e, ClientError):
+                        self.logger.exception(e)  # Register unknown error
+                    user = self.user_info_by_username_v1(username)
             self._users_cache[user.pk] = user
             self._usernames_cache[user.username] = user.pk
         return self.user_info(self._usernames_cache[username])
@@ -463,17 +493,20 @@ class UserMixin:
         """
         user_id = str(user_id)
         if not use_cache or user_id not in self._users_cache:
-            try:
+            if self._has_private_auth():
                 try:
-                    user = self.user_info_gql(user_id)
-                except ClientLoginRequired as e:
-                    if not self.inject_sessionid_to_public():
-                        raise e
-                    user = self.user_info_gql(user_id)  # retry
-            except Exception as e:
-                if not isinstance(e, ClientError):
-                    self.logger.exception(e)
-                user = self.user_info_v1(user_id)
+                    user = self.user_info_v1(user_id)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)
+                    user = self._user_info_public(user_id)
+            else:
+                try:
+                    user = self._user_info_public(user_id)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)
+                    user = self.user_info_v1(user_id)
             self._users_cache[user_id] = user
             self._usernames_cache[user.username] = user.pk
         return deepcopy(self._users_cache[user_id])  # return copy of cache (dict changes protection)
@@ -741,10 +774,13 @@ class UserMixin:
             Tuple of List of users and max_id
         """
         unique_set = set()
-        users = []
+        users: List[UserShort] = []
         while True:
+            count = MAX_USER_COUNT
+            if max_amount:
+                count = min(max_amount - len(users), MAX_USER_COUNT)
             params = {
-                "count": max_amount or MAX_USER_COUNT,
+                "count": count,
                 "rank_token": self.rank_token,
                 "search_surface": "follow_list_page",
                 "query": "",
@@ -788,6 +824,36 @@ class UserMixin:
             users = users[:amount]
         return users
 
+    def iter_user_following_v1(
+        self,
+        user_id: str,
+        amount: int = 0,
+        page_size: int = MAX_USER_COUNT,
+    ) -> Iterator[UserShort]:
+        """
+        Iterate over user's following users by Private Mobile API.
+
+        Parameters
+        ----------
+        user_id: str
+            User id of an instagram account
+        amount: int, optional
+            Maximum number of users to yield, default is 0 - Inf
+        page_size: int, optional
+            Maximum number of users to fetch per page, default is 200
+
+        Returns
+        -------
+        Iterator[UserShort]
+            Iterator of UserShort objects
+        """
+        user_id = str(user_id)
+
+        def fetch_page(max_id: str, max_amount: int) -> Tuple[List[UserShort], str]:
+            return self.user_following_v1_chunk(user_id, max_amount=max_amount, max_id=max_id)
+
+        return iter_paginated(fetch_page, amount=amount, page_size=page_size, initial_cursor="")
+
     def user_following(self, user_id: str, use_cache: bool = True, amount: int = 0) -> Dict[str, UserShort]:
         """
         Get user's following information
@@ -809,15 +875,20 @@ class UserMixin:
         user_id = str(user_id)
         users = self._users_following.get(user_id, {})
         if not use_cache or not users or (amount and len(users) < amount):
-            # Temporary: Instagram Required Login for GQL request
-            # You can inject sessionid from private to public session
-            # try:
-            #     users = self.user_following_gql(user_id, amount)
-            # except Exception as e:
-            #     if not isinstance(e, ClientError):
-            #         self.logger.exception(e)
-            #     users = self.user_following_v1(user_id, amount)
-            users = self.user_following_v1(user_id, amount)
+            if self._has_private_auth():
+                try:
+                    users = self.user_following_v1(user_id, amount)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)
+                    users = self.user_following_gql(user_id, amount)
+            else:
+                try:
+                    users = self.user_following_gql(user_id, amount)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)
+                    users = self.user_following_v1(user_id, amount)
             self._users_following[user_id] = {user.pk: user for user in users}
         following = self._users_following[user_id]
         if amount and len(following) > amount:
@@ -896,7 +967,7 @@ class UserMixin:
         user_id: str,
         max_amount: int = 0,
         max_id: str = "",
-        order: FOLLOWERS_ORDER = None,
+        order: Optional[FOLLOWERS_ORDER] = None,
     ) -> Tuple[List[UserShort], str]:
         """
         Get user's followers information by Private Mobile API and max_id (cursor)
@@ -909,7 +980,7 @@ class UserMixin:
             Maximum number of media to return, default is 0 - Inf
         max_id: str, optional
             Max ID, default value is empty String
-        order: str, optional
+        order: FOLLOWERS_ORDER, optional
             Followers sort order: date_followed_latest or date_followed_earliest
 
         Returns
@@ -920,8 +991,11 @@ class UserMixin:
         unique_set = set()
         users = []
         while True:
+            count = MAX_USER_COUNT
+            if max_amount:
+                count = min(max_amount - len(users), MAX_USER_COUNT)
             params = {
-                "count": max_amount or MAX_USER_COUNT,
+                "count": count,
                 "rank_token": self.rank_token,
                 "search_surface": "follow_list_page",
                 "query": "",
@@ -950,7 +1024,7 @@ class UserMixin:
         self,
         user_id: str,
         amount: int = 0,
-        order: FOLLOWERS_ORDER = None,
+        order: Optional[FOLLOWERS_ORDER] = None,
     ) -> List[UserShort]:
         """
         Get user's followers information by Private Mobile API
@@ -961,7 +1035,7 @@ class UserMixin:
             User id of an instagram account
         amount: int, optional
             Maximum number of media to return, default is 0 - Inf
-        order: str, optional
+        order: FOLLOWERS_ORDER, optional
             Followers sort order: date_followed_latest or date_followed_earliest
 
         Returns
@@ -973,6 +1047,46 @@ class UserMixin:
         if amount:
             users = users[:amount]
         return users
+
+    def iter_user_followers_v1(
+        self,
+        user_id: str,
+        amount: int = 0,
+        page_size: int = MAX_USER_COUNT,
+        order: Optional[FOLLOWERS_ORDER] = None,
+    ) -> Iterator[UserShort]:
+        """
+        Iterate over user's followers by Private Mobile API.
+
+        Parameters
+        ----------
+        user_id: str
+            User id of an instagram account
+        amount: int, optional
+            Maximum number of users to yield, default is 0 - Inf
+        page_size: int, optional
+            Maximum number of users to fetch per page, default is 200
+        order: FOLLOWERS_ORDER, optional
+            Followers sort order: date_followed_latest or date_followed_earliest
+
+        Returns
+        -------
+        Iterator[UserShort]
+            Iterator of UserShort objects
+        """
+        user_id = str(user_id)
+
+        def fetch_page(max_id: str, max_amount: int) -> Tuple[List[UserShort], str]:
+            if order:
+                return self.user_followers_v1_chunk(
+                    user_id,
+                    max_amount=max_amount,
+                    max_id=max_id,
+                    order=order,
+                )
+            return self.user_followers_v1_chunk(user_id, max_amount=max_amount, max_id=max_id)
+
+        return iter_paginated(fetch_page, amount=amount, page_size=page_size, initial_cursor="")
 
     @staticmethod
     def _private_graphql_root(data: Dict, root_field_name: str) -> Dict:
@@ -993,7 +1107,7 @@ class UserMixin:
         max_amount: int = 0,
         max_id: str = None,
         rank_token: str = None,
-        order: FOLLOWERS_ORDER = None,
+        order: Optional[FOLLOWERS_ORDER] = None,
         priority: str = "u=3, i",
     ) -> Tuple[List[UserShort], str]:
         """
@@ -1009,7 +1123,7 @@ class UserMixin:
             The cursor from which it is worth continuing to receive the list of followers
         rank_token: str, optional
             Rank token for the follow list request. Defaults to client rank_token
-        order: str, optional
+        order: FOLLOWERS_ORDER, optional
             Followers sort order: date_followed_latest or date_followed_earliest
         priority: str, optional
             GraphQL request priority header captured from the Android app
@@ -1042,7 +1156,7 @@ class UserMixin:
         user_id: str,
         amount: int = 0,
         rank_token: str = None,
-        order: FOLLOWERS_ORDER = None,
+        order: Optional[FOLLOWERS_ORDER] = None,
         priority: str = "u=3, i",
     ) -> List[UserShort]:
         """
@@ -1056,7 +1170,7 @@ class UserMixin:
             Maximum number of users to return, default is 0 - Inf
         rank_token: str, optional
             Rank token for the follow list request. Defaults to client rank_token
-        order: str, optional
+        order: FOLLOWERS_ORDER, optional
             Followers sort order: date_followed_latest or date_followed_earliest
         priority: str, optional
             GraphQL request priority header captured from the Android app
@@ -1092,7 +1206,7 @@ class UserMixin:
         user_id: str,
         use_cache: bool = True,
         amount: int = 0,
-        order: FOLLOWERS_ORDER = None,
+        order: Optional[FOLLOWERS_ORDER] = None,
     ) -> Dict[str, UserShort]:
         """
         Get user's followers
@@ -1105,7 +1219,7 @@ class UserMixin:
             Whether or not to use information from cache, default value is True
         amount: int, optional
             Maximum number of media to return, default is 0 - Inf
-        order: str, optional
+        order: FOLLOWERS_ORDER, optional
             Followers sort order: date_followed_latest or date_followed_earliest.
             Sorted requests use the private mobile endpoint and bypass cache.
 
@@ -1120,12 +1234,22 @@ class UserMixin:
             return {user.pk: user for user in users}
         users = self._users_followers.get(user_id, {})
         if not use_cache or not users or (amount and len(users) < amount):
-            try:
-                users = self.user_followers_gql(user_id, amount)
-            except Exception as e:
-                if not isinstance(e, ClientError):
-                    self.logger.exception(e)
-                users = self.user_followers_v1(user_id, amount)
+            if self._has_private_auth():
+                try:
+                    users = self.user_followers_v1(user_id, amount)
+                    if self.last_json.get("should_limit_list_of_followers") and (not amount or len(users) < amount):
+                        users = self.user_followers_gql(user_id, amount)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)
+                    users = self.user_followers_gql(user_id, amount)
+            else:
+                try:
+                    users = self.user_followers_gql(user_id, amount)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)
+                    users = self.user_followers_v1(user_id, amount)
             self._users_followers[user_id] = {user.pk: user for user in users}
         followers = self._users_followers[user_id]
         if amount and len(followers) > amount:
@@ -1275,8 +1399,18 @@ class UserMixin:
         """
         assert self.user_id, "Login required"
         user_id = str(user_id)
-        if user_id in self._users_following.get(self.user_id, []):
+        current_user_id = str(self.user_id)
+        following_cache = self._users_following.get(current_user_id)
+        if user_id in (following_cache or {}):
             self.logger.debug("User %s already followed", user_id)
+            return False
+        try:
+            relationship = self.user_friendship_v1(user_id)
+        except Exception as e:
+            logger.debug("Unable to pre-check friendship for %s before follow: %r", user_id, e)
+            relationship = None
+        if relationship and (relationship.following or relationship.outgoing_request):
+            self.logger.debug("User %s already followed or requested", user_id)
             return False
         data = self.with_action_data(
             {
@@ -1287,9 +1421,11 @@ class UserMixin:
             }
         )
         result = self.private_request(f"friendships/create/{user_id}/", data)
-        if self.user_id in self._users_following:
-            self._users_following.pop(self.user_id)  # reset
-        return result["friendship_status"]["following"] is True
+        friendship_status = result["friendship_status"]
+        followed = friendship_status.get("following") is True or friendship_status.get("outgoing_request") is True
+        if followed and following_cache is not None:
+            following_cache[user_id] = self._userhorts_cache.get(user_id) or UserShort(pk=user_id)
+        return followed
 
     def user_unfollow(self, user_id: str) -> bool:
         """
@@ -1318,7 +1454,7 @@ class UserMixin:
             self._users_following[self.user_id].pop(user_id, None)
         return result["friendship_status"]["following"] is False
 
-    def user_block(self, user_id: str, surface: str = "profile") -> bool:
+    def user_block(self, user_id: str, surface: UserBlockSurface = "profile") -> bool:
         """
         Block a User
 
@@ -1326,8 +1462,9 @@ class UserMixin:
         ----------
         user_id: str
             User ID of an Instagram account
-        surface: str, (optional)
-            Surface of block (deafult "profile", also can be "direct_thread_info")
+        surface: UserBlockSurface, optional
+            Surface used by Instagram for the block action, default "profile"; use
+            "direct_thread_info" from Direct thread info.
 
         Returns
         -------
@@ -1349,7 +1486,7 @@ class UserMixin:
 
         return result.get("friendship_status", {}).get("blocking") is True
 
-    def user_unblock(self, user_id: str, surface: str = "profile") -> bool:
+    def user_unblock(self, user_id: str, surface: UserBlockSurface = "profile") -> bool:
         """
         Unlock a User
 
@@ -1357,8 +1494,9 @@ class UserMixin:
         ----------
         user_id: str
             User ID of an Instagram account
-        surface: str, (optional)
-            Surface of block (deafult "profile", also can be "direct_thread_info")
+        surface: UserBlockSurface, optional
+            Surface used by Instagram for the unblock action, default "profile"; use
+            "direct_thread_info" from Direct thread info.
 
         Returns
         -------
@@ -1378,6 +1516,68 @@ class UserMixin:
         assert result.get("status", "") == "ok"
 
         return result.get("friendship_status", {}).get("blocking") is False
+
+    def user_report(self, user_id: str, reason: USER_REPORT_REASON = "spam") -> bool:
+        """
+        Report a User
+
+        Parameters
+        ----------
+        user_id: str
+            User ID of an Instagram account
+        reason: str, optional
+            Report reason. Currently supports ``"spam"``.
+
+        Returns
+        -------
+        bool
+            True if Instagram returns the report confirmation state
+        """
+        user_id = str(user_id)
+        if reason not in USER_REPORT_REASONS:
+            raise ValueError(
+                f'Unsupported user report reason "{reason}". Supported reasons: {tuple(USER_REPORT_REASONS)}'
+            )
+
+        result = self.private_request(
+            "reports/get_frx_prompt/",
+            data={
+                "_uuid": self.uuid,
+                "container_module": "profile",
+                "entry_point": "1",
+                "frx_prompt_request_type": "1",
+                "is_dark_mode": "false",
+                "location": "2",
+                "nua_action": "",
+                "object_id": user_id,
+                "object_type": "5",
+            },
+            with_signature=False,
+        )
+        response = result.get("response", result)
+        context = response.get("context")
+        if not context:
+            raise ClientError("Instagram report flow did not return an initial context", **result)
+
+        for tag in USER_REPORT_REASONS[reason]:
+            result = self.private_request(
+                "reports/get_frx_prompt/",
+                data={
+                    "_uuid": self.uuid,
+                    "context": context,
+                    "frx_prompt_request_type": "2",
+                    "is_dark_mode": "false",
+                    "nua_action": "",
+                    "selected_tag_types": dumps([tag]),
+                },
+                with_signature=False,
+            )
+            response = result.get("response", result)
+            context = response.get("context")
+            if not context:
+                raise ClientError(f'Instagram report flow did not return context after tag "{tag}"', **result)
+
+        return bool(response.get("follow_up_actions"))
 
     def user_remove_follower(self, user_id: str) -> bool:
         """
@@ -1806,6 +2006,112 @@ class UserMixin:
             params=params,
         )
 
+    def user_suggested_profiles(self, user_id: str, expand_suggestion: bool = False) -> dict:
+        """
+        Get suggested profiles ("Suggested for you") for a target user_id.
+
+        Convenience wrapper over :meth:`chaining` and
+        :meth:`fetch_suggestion_details`. By default it returns the raw
+        ``chaining`` payload; with ``expand_suggestion=True`` it feeds the
+        chained pks back into ``fetch_suggestion_details`` and returns the
+        social-context-rich payload instead.
+
+        Parameters
+        ----------
+        user_id: str
+            Target user pk whose suggested profiles to fetch.
+        expand_suggestion: bool, optional
+            When ``True``, return the expanded ``fetch_suggestion_details``
+            payload. Falls back to the ``chaining`` payload when the target
+            has no chained users. Defaults to ``False``.
+
+        Returns
+        -------
+        dict
+            Raw ``discover/chaining/`` response, or the
+            ``discover/fetch_suggestion_details/`` response when
+            ``expand_suggestion`` is ``True`` and chained users exist
+            (currently keyed by ``items`` in app responses).
+
+        Raises
+        ------
+        InvalidTargetUser
+            Instagram refused chaining for this target ("Not eligible
+            for chaining."). Common on locked-down / private accounts.
+        """
+        chained = self.chaining(user_id)
+        if not expand_suggestion:
+            return chained
+        chained_ids = ",".join(str(user["pk"]) for user in chained.get("users", []) if user.get("pk"))
+        if not chained_ids:
+            return chained
+        return self.fetch_suggestion_details(user_id, chained_ids)
+
+    @staticmethod
+    def _serialize_address_book_contacts(contacts: List[Union[AddressBookContact, dict]]) -> List[dict]:
+        return [
+            contact.model_dump(exclude_none=True) if isinstance(contact, AddressBookContact) else contact
+            for contact in contacts
+        ]
+
+    @staticmethod
+    def _serialize_address_book_include(include: Union[str, Sequence[str]]) -> str:
+        if isinstance(include, str):
+            return include
+        return ",".join(str(field) for field in include)
+
+    def address_book_link(
+        self,
+        contacts: List[Union[AddressBookContact, dict]],
+        include: Union[str, Sequence[str]] = ADDRESS_BOOK_DEFAULT_INCLUDE,
+    ) -> dict:
+        """
+        Upload/link address book contacts and return Instagram's raw suggestions response.
+
+        Parameters
+        ----------
+        contacts: List[AddressBookContact | dict]
+            Address book contacts as typed objects, or raw dictionaries in
+            Instagram's mobile payload shape, for example
+            ``{"phone_numbers": [{"phone_number": "+15555550123"}],
+            "email_addresses": [], "first_name": "Test", "last_name": "Contact"}``.
+        include: Sequence[str] | str, optional
+            Optional response fields requested from Instagram. Defaults to
+            ``("extra_display_name", "thumbnails")``.
+
+        Returns
+        -------
+        dict
+            Raw ``address_book/link/`` response, usually containing suggested users
+            when Instagram matches uploaded contacts.
+        """
+        include_value = self._serialize_address_book_include(include)
+        data = {
+            "contacts": json.dumps(self._serialize_address_book_contacts(contacts), separators=(",", ":")),
+            "_uuid": self.uuid,
+        }
+        if self.user_id:
+            data["_uid"] = str(self.user_id)
+        return self.private_request(
+            "address_book/link/",
+            data=data,
+            params={"include": include_value} if include_value else None,
+        )
+
+    def address_book_unlink(self) -> dict:
+        """
+        Disconnect the uploaded address book from the current account.
+
+        Returns
+        -------
+        dict
+            Raw ``address_book/unlink/`` response.
+        """
+        return self.private_request(
+            "address_book/unlink/",
+            data={"_uuid": self.uuid},
+        )
+
     def user_stream_by_username_v1(self, username: str) -> dict:
         """
         Get the streamed profile envelope by username.
@@ -1874,6 +2180,18 @@ class UserMixin:
         }
         try:
             return self.private_request(f"users/{user_id}/info_stream/", data=data)
+        except ClientJSONDecodeError:
+            response_text = getattr(getattr(self, "last_response", None), "text", "") or ""
+            for line in response_text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    return json.loads(line)
+                except JSONDecodeError:
+                    break
+            logger.exception("Unable to parse streamed user response for user_id %r", user_id)
+            raise UserNotFound("User not found")
         except (ClientNotFoundError, ClientError) as e:
             logger.exception(
                 "Client error user_stream_by_id_v1, exception: %r, user_id %r",
@@ -1892,6 +2210,8 @@ class UserMixin:
         (defensive behaviour matching observed IG quirks).
         """
         data = {}
+        if isinstance(resp.get("user"), dict):
+            data.update(resp["user"])
         for urow in resp.get("stream_rows", []):
             data.update(urow.get("user", {}))
         if data:
@@ -2010,7 +2330,7 @@ class UserMixin:
         client_doc_id: str = "28479704797510738576165798526",
         max_id: int = None,
         priority: str = None,
-        order: str = None,
+        order: Optional[FOLLOWERS_ORDER] = None,
         exclude_field_is_favorite: bool = None,
         exclude_unused_fields: bool = None,
     ) -> dict:
@@ -2056,7 +2376,7 @@ class UserMixin:
         client_doc_id: str = "161046392817718486717479294775",
         max_id: int = None,
         priority: str = None,
-        order: str = None,
+        order: Optional[FOLLOWERS_ORDER] = None,
         exclude_field_is_favorite: bool = None,
         exclude_unused_fields: bool = None,
         skip_preview_hashtags: bool = True,

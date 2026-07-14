@@ -8,7 +8,7 @@ import time
 import uuid
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Union
+from typing import Any, Dict, Iterable, List, Literal, Optional, Union
 from uuid import uuid4
 
 import requests
@@ -18,6 +18,7 @@ from instagrapi import config
 from instagrapi.exceptions import (
     BadCredentials,
     BadPassword,
+    ClientError,
     ClientThrottledError,
     PleaseWaitFewMinutes,
     PrivateError,
@@ -25,27 +26,19 @@ from instagrapi.exceptions import (
     TwoFactorRequired,
     UnknownError,
 )
+from instagrapi.types import UserShort
 from instagrapi.utils.auth import gen_token, generate_jazoest
 from instagrapi.utils.serialization import dumps
 
 # from instagrapi.zones import CET
-TIMELINE_FEED_REASONS = (
+TIMELINE_FEED_REASON = Literal[
     "cold_start_fetch",
     "warm_start_fetch",
     "pagination",
     "pull_to_refresh",
     "auto_refresh",
-)
-REELS_TRAY_REASONS = ("cold_start", "pull_to_refresh")
-try:
-    from typing import Literal
-
-    TIMELINE_FEED_REASON = Literal[TIMELINE_FEED_REASONS]
-    REELS_TRAY_REASON = Literal[REELS_TRAY_REASONS]
-except ImportError:
-    # python <= 3.8
-    TIMELINE_FEED_REASON = str
-    REELS_TRAY_REASON = str
+]
+REELS_TRAY_REASON = Literal["cold_start", "pull_to_refresh"]
 
 
 class PreLoginFlowMixin:
@@ -524,6 +517,20 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
             return value.strip().lower() in {"1", "true", "yes"}
         return False
 
+    def _login_response_requires_recovery(self, data: Dict) -> bool:
+        values = [self._find_login_response_value(data, key) for key in ("message", "error_title", "error_body")]
+        text = " ".join(value.lower() for value in values if isinstance(value, str))
+        return any(
+            marker in text
+            for marker in (
+                "linked facebook account",
+                "forgotten password",
+                "forgot password",
+                "send you an email",
+                "get back into your account",
+            )
+        )
+
     def _normalize_backup_code(self, code: str) -> str:
         return re.sub(r"[\s-]+", "", str(code).strip())
 
@@ -538,6 +545,13 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
         if sms_enabled and not totp_enabled:
             return "sms"
         return "totp"
+
+    def _is_unavailable_caa_bloks_login_error(self, exc: ClientError) -> bool:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None) or getattr(exc, "code", None)
+        error_type = str(getattr(exc, "error_type", "") or "").casefold()
+        message = str(getattr(exc, "message", "") or exc).casefold()
+        return status_code == 404 or (error_type == "field_exception" and "payload returned is null" in message)
 
     def _login_with_bloks_two_factor(self, verification_code: str, login_json: Dict, exc: Exception) -> bool:
         context = self._extract_two_step_verification_context(login_json)
@@ -577,7 +591,23 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
         ) from exc
 
     def _login_with_caa_bloks_two_factor(self, verification_code: str, password: str, exc: Exception) -> bool:
-        caa_result = self.bloks_caa_login_send_request(password, login_attempt_count=1)
+        try:
+            caa_result = self.bloks_caa_login_send_request(password, login_attempt_count=1)
+        except ClientError as caa_exc:
+            if not self._is_unavailable_caa_bloks_login_error(caa_exc):
+                raise
+            login_json = deepcopy(self.last_json) if isinstance(self.last_json, dict) else {}
+            raise TwoFactorRequired(
+                "Instagram rejected the legacy login endpoint and the current "
+                "CAA/Bloks login endpoint is unavailable for this account/session. "
+                "Complete verification in the official Instagram app or web flow "
+                "on a trusted device, then retry with the same saved client "
+                "settings, device identifiers, and proxy/IP. If this persists, "
+                "capture a fresh CAA login flow because Instagram may require "
+                "additional Bloks preflight steps before send_login_request.",
+                response=getattr(caa_exc, "response", getattr(exc, "response", None)),
+                **self._exception_context(login_json),
+            ) from caa_exc
         context = self.bloks_extract_two_step_verification_context(caa_result)
         login_json = deepcopy(self.last_json) if isinstance(self.last_json, dict) else {}
         if not context:
@@ -634,7 +664,7 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
 
         self.set_timezone_offset(timezone_offset, timezone_name=timezone_name or None)
         self.set_push_disabled(push_disabled)
-        self.set_device(self.settings.get("device_settings"))
+        self.set_device(self.settings.get("device_settings"), hydrate_app_profile=True)
         self.set_user_agent(self.settings.get("user_agent"))
         self.set_uuids(self.settings.get("uuids") or {})
         self.set_locale(locale)
@@ -653,6 +683,17 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
             self.private.headers.pop("IG-U-RUR", None)
         self.private.headers.update(headers)
         return True
+
+    def _user_short_from_private_stream(self, user_id: str) -> UserShort:
+        user_id = str(user_id)
+        profile = self.user_stream_by_id_flat(user_id)
+        if not isinstance(profile, dict):
+            raise PrivateError("Missing private stream profile payload")
+        username = profile.get("username")
+        if not username:
+            raise PrivateError("Missing username in private stream profile")
+        pk = profile.get("pk") or profile.get("pk_id") or user_id
+        return UserShort(pk=str(pk), username=username)
 
     def login_by_sessionid(self, sessionid: str) -> bool:
         """
@@ -682,7 +723,10 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
         try:
             user = self.user_info_v1(int(user_id))
         except (PrivateError, ValidationError):
-            user = self.user_short_gql(int(user_id))
+            try:
+                user = self._user_short_from_private_stream(user_id)
+            except (ClientError, ValidationError, KeyError, TypeError, AttributeError):
+                user = self.user_short_gql(int(user_id))
         self.username = user.username
         self.authorization_data["ds_user_id"] = str(user.pk)
         self.private.cookies.set("ds_user_id", str(user.pk))
@@ -770,6 +814,8 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
                     response=getattr(exc, "response", None),
                     **self._exception_context(login_json),
                 ) from exc
+            if not context and self._login_response_requires_recovery(login_json):
+                raise
             if context:
                 logged = self._login_with_bloks_two_factor(verification_code, login_json, exc)
             else:
@@ -903,7 +949,7 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
         Dict
             Current session settings as a Dict
         """
-        return {
+        settings = {
             "uuids": {
                 "phone_id": self.phone_id,
                 "uuid": self.uuid,
@@ -938,6 +984,9 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
             "public_transport_impersonate": self.public_transport_impersonate,
             "tls_verify": self.tls_verify,
         }
+        if self.settings.get("fbns_auth"):
+            settings["fbns_auth"] = self.settings["fbns_auth"]
+        return settings
 
     def set_settings(self, settings: Dict) -> bool:
         """
@@ -1010,7 +1059,7 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
         session_retry_total: int = None,
         session_retry_backoff_factor: Union[int, float] = None,
         session_retry_statuses: list = None,
-        public_transport: str = None,
+        public_transport: Optional[Literal["requests", "curl"]] = None,
         public_transport_impersonate: str = None,
     ) -> bool:
         if request_timeout is not None:
@@ -1053,7 +1102,7 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
             )
         return True
 
-    def set_device(self, device: Dict = None, reset: bool = False) -> bool:
+    def set_device(self, device: Dict = None, reset: bool = False, hydrate_app_profile: bool = False) -> bool:
         """
         Helper to set a device for login
 
@@ -1061,6 +1110,8 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
         ----------
         device: Dict, optional
             Dict of device settings, default is None
+        hydrate_app_profile: bool, optional
+            Hydrate incomplete app profile fields from the current default app when loading saved settings
 
         Returns
         -------
@@ -1074,13 +1125,13 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
         if self.settings:
             uuids = self.settings.get("uuids") or {}
             seed = uuids.get("uuid")
-        self.set_app(seed=seed)
+        self.set_app(seed=seed, hydrate_incomplete_profile=hydrate_app_profile)
         self.set_user_agent()
         if reset:
             self.set_uuids({})
         return True
 
-    def set_app(self, app: Union[str, Dict] = None, seed: str = None) -> bool:
+    def set_app(self, app: Union[str, Dict] = None, seed: str = None, hydrate_incomplete_profile: bool = False) -> bool:
         """
         Helper to set app version settings
 
@@ -1090,6 +1141,8 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
             App version string or settings dict
         seed: str, optional
             Seed used for stable app selection
+        hydrate_incomplete_profile: bool, optional
+            Hydrate incomplete app profile fields from the current default app
 
         Returns
         -------
@@ -1120,6 +1173,14 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
         def default_settings() -> Dict:
             return config.APP_SETTINGS.get(config.DEFAULT_APP_VERSION) or pick_by_seed()
 
+        def is_current_or_newer_app_version(value: Any) -> bool:
+            try:
+                version = tuple(int(part) for part in str(value).split("."))
+                default_version = tuple(int(part) for part in config.DEFAULT_APP_VERSION.split("."))
+            except (TypeError, ValueError):
+                return False
+            return version >= default_version
+
         if app:
             if isinstance(app, str):
                 matched = config.APP_SETTINGS.get(app)
@@ -1134,7 +1195,13 @@ class LoginMixin(PreLoginFlowMixin, PostLoginFlowMixin):
             if matched and not override_app_version:
                 apply_settings(matched)
             else:
-                if override_app_version or not app_version:
+                has_complete_app_profile = all(self.device_settings.get(key) for key in app_keys)
+                should_hydrate_incomplete_profile = (
+                    hydrate_incomplete_profile
+                    and not has_complete_app_profile
+                    and is_current_or_newer_app_version(app_version)
+                )
+                if override_app_version or not app_version or should_hydrate_incomplete_profile:
                     apply_settings(default_settings())
 
         if override_app_version:

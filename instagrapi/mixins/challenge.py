@@ -20,6 +20,7 @@ from instagrapi.exceptions import (
 )
 
 WAIT_SECONDS = 5
+BLOKS_REDIRECT_ACTION = "com.bloks.www.ig.challenge.redirect.async"
 
 
 class ChallengeChoice(Enum):
@@ -42,6 +43,14 @@ class ChallengeResolveMixin:
     Helpers for resolving login challenge
     """
 
+    @staticmethod
+    def _normalize_challenge_api_path(api_path: str) -> str:
+        if api_path.startswith("/api/v1/"):
+            return api_path[len("/api/v1") :]
+        if api_path.startswith("/api/"):
+            return api_path[len("/api") :]
+        return api_path
+
     def challenge_code_or_raised(self, choice: ChallengeChoice, wait_seconds: int = 5, attempts: int = 24) -> str:
         error_context = dict(self.last_json)
         error_context.pop("message", None)
@@ -62,6 +71,73 @@ class ChallengeResolveMixin:
             **error_context,
         )
 
+    def _challenge_error_context(self) -> Dict:
+        return {key: value for key, value in self.last_json.items() if key != "message"}
+
+    def _raise_bloks_redirect_required(self) -> None:
+        raise ChallengeRequired(
+            "Manual verification required via Instagram Bloks redirect checkpoint. "
+            "Please confirm the login in the official Instagram app or web flow on a trusted device, "
+            "then retry with the same saved client settings, device identifiers, and proxy/IP.",
+            **self._challenge_error_context(),
+        )
+
+    def _challenge_resolve_change_password(self) -> bool:
+        challenge_context = self.last_json.get("challenge_context")
+        if not challenge_context:
+            raise ChallengeRequired(
+                "Password change required, but Instagram did not return a challenge context. "
+                "Complete the flow manually.",
+                **self._challenge_error_context(),
+            )
+        wait_seconds = 5
+        pwd = None
+        for attempt in range(24):
+            pwd = self.change_password_handler(self.username)
+            if pwd:
+                break
+            time.sleep(wait_seconds)
+        if not pwd:
+            raise ChallengeRequired(
+                "Password change required. Provide a new password via "
+                "change_password_handler or complete the flow manually.",
+                **self._challenge_error_context(),
+            )
+        self.logger.info(
+            "New password (%d chars) entered for %s (%d attempts by %d seconds)",
+            len(pwd),
+            self.username,
+            attempt,
+            wait_seconds,
+        )
+        return self.bloks_change_password(pwd, challenge_context)
+
+    def challenge_bloks_redirect_dismiss(self) -> bool:
+        """
+        Acknowledge a pending Bloks redirect checkpoint after manual approval.
+
+        Call this after approving the login in the official Instagram app while
+        keeping the same client instance/settings alive.
+        """
+        if self.last_json.get("bloks_action") != BLOKS_REDIRECT_ACTION or not self.last_json.get("challenge_context"):
+            raise ChallengeRequired(
+                "No pending Bloks redirect challenge context found. "
+                "Retry the original login/request first, then approve it in the official app.",
+                **self._challenge_error_context(),
+            )
+        result = self.bloks_challenge_take_challenge(
+            challenge_context=self.last_json["challenge_context"],
+        )
+        if isinstance(result, dict):
+            self.last_json = result
+        if self.last_json.get("status") != "ok":
+            self._raise_bloks_redirect_required()
+        if self.last_json.get("action") == "close" or self.last_json.get("type") == "CHALLENGE_REDIRECTION":
+            return True
+        if self.last_json.get("bloks_action") == BLOKS_REDIRECT_ACTION:
+            self._raise_bloks_redirect_required()
+        return True
+
     def challenge_resolve(self, last_json: Dict) -> bool:
         """
         Start challenge resolve
@@ -72,13 +148,23 @@ class ChallengeResolveMixin:
             A boolean value
         """
         # START GET REQUEST to challenge_url
-        challenge_url = last_json["challenge"]["api_path"]
+        challenge_url = self._normalize_challenge_api_path(last_json["challenge"]["api_path"])
         if challenge_url.startswith("/auth_platform/"):
             last_json["message"] = (
                 "Manual verification required via Instagram auth platform flow. "
                 "This challenge is not yet supported automatically."
             )
             raise ChallengeRequired(**last_json)
+        if last_json.get("challenge", {}).get("native_flow") and challenge_url.startswith("/challenge/"):
+            error_context = dict(last_json)
+            error_context["message"] = "challenge_required"
+            raise ChallengeRequired(
+                "Manual verification required via Instagram native challenge flow. "
+                "This checkpoint is not handled by challenge_code_handler or change_password_handler; "
+                "complete it in the official Instagram app or web flow on a trusted device. "
+                "Retry with the same saved client settings, device identifiers, and proxy/IP.",
+                **error_context,
+            )
         try:
             user_id, nonce_code = challenge_url.split("/")[2:4]
             challenge_context = last_json.get("challenge", {}).get("challenge_context")
@@ -100,7 +186,7 @@ class ChallengeResolveMixin:
             # not enough values to unpack (expected 2, got 1)
             params = {}
         try:
-            self._send_private_request(challenge_url[1:], params=params)
+            self._send_private_request(challenge_url.lstrip("/"), params=params)
         except ChallengeRequired:
             assert self.last_json["message"] == "challenge_required", self.last_json
             return self.challenge_resolve_contact_form(challenge_url)
@@ -416,7 +502,7 @@ class ChallengeResolveMixin:
             A boolean value
         """
         step_name = self.last_json.get("step_name", "")
-        if step_name == "delta_login_review" or step_name == "scraping_warning":
+        if step_name in ("delta_login_review", "delta_acknowledge_approved", "scraping_warning"):
             # IT WAS ME (by GEO)
             self._send_private_request(challenge_url, {"choice": "0"})
             return True
@@ -488,6 +574,27 @@ class ChallengeResolveMixin:
             if self.last_json.get("step_name") == step_name:
                 raise ChallengeError(f"submit_phone challenge did not advance after phone submission: {self.last_json}")
             return self.challenge_resolve_simple(challenge_url)
+        elif self.last_json.get("bloks_action") == BLOKS_REDIRECT_ACTION:
+            if self.last_json.get("challenge_type_enum_str") == "PASSWORD_RESET":
+                return self._challenge_resolve_change_password()
+            challenge_context = self.last_json.get("challenge_context")
+            if not challenge_context:
+                self._raise_bloks_redirect_required()
+            result = self.bloks_challenge_take_challenge(
+                challenge_context=challenge_context,
+                choice=0,
+            )
+            if isinstance(result, dict):
+                self.last_json = result
+            if self.last_json.get("status") != "ok":
+                self._raise_bloks_redirect_required()
+            if self.last_json.get("action") == "close" or self.last_json.get("type") == "CHALLENGE_REDIRECTION":
+                return True
+            if self.last_json.get("bloks_action") == BLOKS_REDIRECT_ACTION:
+                self._raise_bloks_redirect_required()
+            if self.last_json.get("step_name"):
+                return self.challenge_resolve_simple(challenge_url)
+            return True
         elif step_name == "":
             assert self.last_json.get("action", "") == "close"
             assert self.last_json.get("status", "") == "ok"
@@ -503,27 +610,7 @@ class ChallengeResolveMixin:
             #      "challenge_type_enum": "PASSWORD_RESET"}',
             #  'challenge_type_enum_str': 'PASSWORD_RESET',
             #  'status': 'ok'}
-            wait_seconds = 5
-            pwd = None
-            for attempt in range(24):
-                pwd = self.change_password_handler(self.username)
-                if pwd:
-                    break
-                time.sleep(wait_seconds)
-            if not pwd:
-                raise ChallengeRequired(
-                    "Password change required. Provide a new password via "
-                    "change_password_handler or complete the flow manually.",
-                    **{key: value for key, value in self.last_json.items() if key != "message"},
-                )
-            self.logger.info(
-                "New password (%d chars) entered for %s (%d attempts by %d seconds)",
-                len(pwd),
-                self.username,
-                attempt,
-                wait_seconds,
-            )
-            return self.bloks_change_password(pwd, self.last_json["challenge_context"])
+            return self._challenge_resolve_change_password()
         elif step_name == "ufac_www_bloks":
             raise ChallengeRequired(
                 "Manual verification required via Instagram UFAC web bloks checkpoint. "
