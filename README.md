@@ -215,6 +215,36 @@ finally:
 See the full [Realtime MQTT guide](docs/usage-guide/realtime.md) for lower-level
 subscriptions and event details.
 
+### Receive Direct push notifications over FBNS
+
+FBNS uses Instagram's separate push MQTT connection and registers an Android
+push token for the logged-in session. It is useful when you need push payloads
+such as Direct notification callbacks.
+
+```python
+import json
+
+from instagrapi import Client
+
+cl = Client()
+cl.login(USERNAME, PASSWORD)
+
+
+def handle_push(payload):
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+cl.fbns_on("push", handle_push)
+fbns = cl.fbns_connect()
+
+try:
+    fbns.ping()
+    while True:
+        cl.fbns_read_once()
+finally:
+    cl.fbns_disconnect()
+```
+
 ## Features
 
 * Uses [Web API](https://subzeroid.github.io/instagrapi/usage-guide/fundamentals.html) and [Mobile API](https://subzeroid.github.io/instagrapi/usage-guide/fundamentals.html) flows where available
@@ -222,13 +252,14 @@ subscriptions and event details.
 * Includes email/SMS-based [challenge resolver](https://subzeroid.github.io/instagrapi/usage-guide/challenge_resolver.html) hooks
 * Uploads and downloads photos, videos, albums, IGTV, reels, and stories
 * Works with users, media, comments, locations, hashtags, collections, notes, direct messages, and insights
+* Exposes account notification setting helpers with typed notification categories
 * Supports story building with mentions, hashtags, link stickers, and media stickers
 * Includes helpers for current location search and Direct message workflows
 * Supports mobile follower sorting with `date_followed_latest` and `date_followed_earliest`
 * App-side discovery surfaces: `chaining`, `fetch_suggestion_details`, `discover_recommended_accounts_for_category_v1`, `user_stream_*`, `user_web_profile_info_v1`
-* v2 search SERPs: `fbsearch_accounts_v2`, `fbsearch_reels_v2`, `fbsearch_topsearch_v2`, `fbsearch_typehead`
+* v2 search SERPs: `media_search`, `fbsearch_accounts_v2`, `fbsearch_reels_v2`, `fbsearch_topsearch_v2`, `fbsearch_typehead`
 * Alternative media-info path (`media_info_v2`) for ad-tagged / sponsored media that the canonical endpoint refuses
-* Experimental Realtime MQTT receive helpers for live events and Direct message sync
+* Experimental Realtime MQTT helpers for live events, Direct message sync, lightweight Direct actions, and FBNS push callbacks
 
 Anonymous/public web paths are best treated as opportunistic rather than guaranteed. Instagram can change or restrict them independently of the library, so production-grade workflows should prefer authenticated sessions.
 

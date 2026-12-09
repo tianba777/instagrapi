@@ -5,7 +5,7 @@ import time
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from instagrapi.exceptions import (
@@ -30,9 +30,10 @@ from instagrapi.mixins.graphql import GQL_STUFF
 from instagrapi.types import Location, Media, Story, StoryMedia, UserShort, Usertag
 from instagrapi.utils.auth import generate_jazoest
 from instagrapi.utils.ids import InstagramIdCodec
+from instagrapi.utils.iterators import iter_paginated
 from instagrapi.utils.serialization import dumps, json_value
 
-MEDIA_INFO_DOC_ID = "8845758582119845"
+MEDIA_INFO_DOC_ID = "27128499623469141"
 IG_PROFILE_TIMELINE_DOC_ID = "56030350814417327502004290437"
 
 
@@ -82,6 +83,46 @@ class MediaMixin:
             media["id"] = f"{media_id}_{user['pk']}"
         if "taken_at" not in media and "1ltaken_at" in media:
             media["taken_at"] = media["1ltaken_at"]
+        return media
+
+    @staticmethod
+    def _normalize_xdt_media_info(media: Dict) -> Dict:
+        media = deepcopy(media)
+        user = media.get("user") or {}
+        if "pk" not in user and user.get("id"):
+            user["pk"] = user["id"]
+        media["user"] = user
+        media_pk = str(media.get("pk") or "")
+        media_id = str(media.get("id") or "")
+        if not media_pk and media_id:
+            media_pk = media_id.split("_", 1)[0]
+            media["pk"] = media_pk
+        elif "_" in media_pk:
+            media_pk = media_pk.split("_", 1)[0]
+            media["pk"] = media_pk
+        if media_id and "_" not in media_id and user.get("pk"):
+            media["id"] = f"{media_id}_{user['pk']}"
+        elif not media_id and media_pk and user.get("pk"):
+            media["id"] = f"{media_pk}_{user['pk']}"
+        if "code" not in media and media.get("shortcode"):
+            media["code"] = media["shortcode"]
+        if "taken_at" not in media and "taken_at_timestamp" in media:
+            media["taken_at"] = media["taken_at_timestamp"]
+        if not media.get("media_type"):
+            if media.get("carousel_media"):
+                media["media_type"] = 8
+            elif media.get("video_versions"):
+                media["media_type"] = 2
+            else:
+                media["media_type"] = 1
+        if isinstance(media.get("caption"), str):
+            media["caption"] = {"text": media["caption"]}
+        elif "caption_text" in media and "caption" not in media:
+            media["caption"] = {"text": media.pop("caption_text") or ""}
+        elif "caption_text" in media:
+            media.pop("caption_text", None)
+        if media.get("carousel_media"):
+            media["carousel_media"] = [MediaMixin._normalize_xdt_media_info(item) for item in media["carousel_media"]]
         return media
 
     def _user_medias_paginated_app_gql(self, user_id: str, amount: int = 0, end_cursor=None) -> Tuple[List[Media], str]:
@@ -541,13 +582,22 @@ class MediaMixin:
         ):
             data = self.public_doc_id_graphql_request(
                 MEDIA_INFO_DOC_ID,
-                {"shortcode": shortcode},
+                {
+                    "shortcode": shortcode,
+                    "__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider": False,
+                },
                 referer=f"https://www.instagram.com/p/{shortcode}/",
+                url=self.GRAPHQL_PUBLIC_WEB_API_URL,
+                include_lsd=True,
+                headers={"X-FB-Friendly-Name": "PolarisPostRootQuery"},
             )
             media = data.get("xdt_shortcode_media") or data.get("shortcode_media")
-            if not media:
+            if media:
+                return extract_media_gql(media)
+            media_items = json_value(data, "xdt_api__v1__media__shortcode__web_info", "items", default=[])
+            if not media_items:
                 raise MediaNotFound(media_pk=media_pk, **data)
-            return extract_media_gql(media)
+            return extract_media_v1(self._normalize_xdt_media_info(media_items[0]))
         if not data.get("shortcode_media"):
             raise MediaNotFound(media_pk=media_pk, **data)
         if data["shortcode_media"]["location"] and self.authorization:
@@ -555,6 +605,14 @@ class MediaMixin:
                 extract_location(data["shortcode_media"]["location"])
             ).dict()
         return extract_media_gql(data["shortcode_media"])
+
+    def _media_info_public(self, media_pk: str) -> Media:
+        try:
+            return self.media_info_gql(media_pk)
+        except ClientLoginRequired as e:
+            if not self.inject_sessionid_to_public():
+                raise e
+            return self.media_info_gql(media_pk)
 
     def media_info_v1(self, media_pk: str) -> Media:
         """
@@ -631,19 +689,22 @@ class MediaMixin:
         """
         media_pk = self.media_pk(media_pk)
         if not use_cache or media_pk not in self._medias_cache:
-            try:
+            if self._has_private_auth():
                 try:
-                    media = self.media_info_gql(media_pk)
-                except ClientLoginRequired as e:
-                    if not self.inject_sessionid_to_public():
-                        raise e
-                    media = self.media_info_gql(media_pk)  # retry
-            except Exception as e:
-                if not isinstance(e, ClientError):
-                    self.logger.exception(e)  # Register unknown error
-                # Restricted Video: This video is not available in your country.
-                # Or private account
-                media = self.media_info_v1(media_pk)
+                    media = self.media_info_v1(media_pk)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)  # Register unknown error
+                    media = self._media_info_public(media_pk)
+            else:
+                try:
+                    media = self._media_info_public(media_pk)
+                except Exception as e:
+                    if not isinstance(e, ClientError):
+                        self.logger.exception(e)  # Register unknown error
+                    # Restricted Video: This video is not available in your country.
+                    # Or private account
+                    media = self.media_info_v1(media_pk)
             self._medias_cache[media_pk] = media
         return deepcopy(self._medias_cache[media_pk])  # return copy of cache (dict changes protection)
 
@@ -725,6 +786,39 @@ class MediaMixin:
             self.with_default_data(data),
         )
         return result
+
+    def media_link_reel(self, media_id: str, target_media_id: str, link_name: str = "Watch Next") -> bool:
+        """
+        Link one Reel to another Reel.
+
+        Parameters
+        ----------
+        media_id: str
+            Origin media id that receives the linked Reel navigation button
+        target_media_id: str
+            Destination media id opened by the linked Reel navigation button
+        link_name: str, optional
+            Text shown by Instagram for the link, default value is "Watch Next"
+
+        Returns
+        -------
+        bool
+            A boolean value
+        """
+        assert self.user_id, "Login required"
+        media_id = self.media_id(media_id)
+        target_media_id = self.media_id(target_media_id)
+        data = {
+            "_uid": str(self.user_id),
+            "_uuid": self.uuid,
+            "linked_media_info": dumps({"media_id": target_media_id, "link_name": link_name}),
+        }
+        self._medias_cache.pop(self.media_pk(media_id), None)
+        result = self.private_request(
+            f"media/{media_id}/edit_media/",
+            self.with_action_data(data),
+        )
+        return result.get("status") == "ok"
 
     def media_user(self, media_pk: str) -> UserShort:
         """
@@ -1155,27 +1249,36 @@ class MediaMixin:
             A tuple containing a list of medias and the next end_cursor value
         """
 
-        class EndCursorIsV1(Exception):
-            pass
-
-        try:
-            if end_cursor and "_" in end_cursor:
-                # end_cursor is a v1 next_max_id, so we need to use v1 API
-                raise EndCursorIsV1
+        def public_lookup():
             try:
-                medias, end_cursor = self.user_medias_paginated_gql(user_id, amount, end_cursor=end_cursor)
+                medias, next_cursor = self.user_medias_paginated_gql(user_id, amount, end_cursor=end_cursor)
             except ClientLoginRequired as e:
                 if not self.inject_sessionid_to_public():
                     raise e
-                medias, end_cursor = self.user_medias_paginated_gql(user_id, amount, end_cursor=end_cursor)
-        except PrivateError as e:
-            raise e
-        except Exception as e:
-            if isinstance(e, EndCursorIsV1):
-                pass
-            elif not isinstance(e, ClientError):
-                self.logger.exception(e)
-            medias, end_cursor = self.user_medias_paginated_v1(user_id, amount, end_cursor=end_cursor)
+                medias, next_cursor = self.user_medias_paginated_gql(user_id, amount, end_cursor=end_cursor)
+            return medias, next_cursor
+
+        end_cursor_is_v1 = bool(end_cursor and "_" in end_cursor)
+        if self._has_private_auth() or end_cursor_is_v1:
+            try:
+                medias, end_cursor = self.user_medias_paginated_v1(user_id, amount, end_cursor=end_cursor)
+            except PrivateError as e:
+                raise e
+            except Exception as e:
+                if end_cursor_is_v1:
+                    raise e
+                if not isinstance(e, ClientError):
+                    self.logger.exception(e)
+                medias, end_cursor = public_lookup()
+        else:
+            try:
+                medias, end_cursor = public_lookup()
+            except PrivateError as e:
+                raise e
+            except Exception as e:
+                if not isinstance(e, ClientError):
+                    self.logger.exception(e)
+                medias, end_cursor = self.user_medias_paginated_v1(user_id, amount, end_cursor=end_cursor)
         return medias, end_cursor
 
     def user_medias_chunk(self, user_id: str, end_cursor: str = "") -> Tuple[List[Media], str]:
@@ -1183,6 +1286,30 @@ class MediaMixin:
         Compatibility alias for aiograpi's original chunk naming.
         """
         return self.user_medias_paginated(user_id, amount=0, end_cursor=end_cursor)
+
+    def iter_user_medias(self, user_id: str, amount: int = 0, page_size: int = 0) -> Iterator[Media]:
+        """
+        Iterate over a user's media.
+
+        Parameters
+        ----------
+        user_id: str
+        amount: int, optional
+            Maximum number of media to yield, default is 0 (all medias)
+        page_size: int, optional
+            Maximum number of media to fetch per page. Default value 0 keeps the endpoint default.
+
+        Returns
+        -------
+        Iterator[Media]
+            Iterator of Media objects
+        """
+        user_id = str(user_id)
+
+        def fetch_page(end_cursor: str, page_amount: int) -> Tuple[List[Media], str]:
+            return self.user_medias_paginated(user_id, amount=page_amount, end_cursor=end_cursor)
+
+        return iter_paginated(fetch_page, amount=amount, page_size=page_size, initial_cursor="")
 
     def user_pinned_medias(self, user_id) -> List[Media]:
         """
@@ -1235,22 +1362,37 @@ class MediaMixin:
         amount = int(amount)
         user_id = int(user_id)
         sleep = int(sleep)
-        try:
+
+        def public_lookup():
             try:
                 medias = self.user_medias_gql(user_id, amount, sleep)
             except ClientLoginRequired as e:
                 if not self.inject_sessionid_to_public():
                     raise e
                 medias = self.user_medias_gql(user_id, amount, sleep)  # retry
-        except PrivateError as e:
-            raise e
-        except Exception as e:
-            if not isinstance(e, ClientError):
-                self.logger.exception(e)
-            # User may been private, attempt via Private API
-            # (You can check is_private, but there may be other reasons,
-            #  it is better to try through a Private API)
-            medias = self.user_medias_v1(user_id, amount)
+            return medias
+
+        if self._has_private_auth():
+            try:
+                medias = self.user_medias_v1(user_id, amount)
+            except PrivateError as e:
+                raise e
+            except Exception as e:
+                if not isinstance(e, ClientError):
+                    self.logger.exception(e)
+                medias = public_lookup()
+        else:
+            try:
+                medias = public_lookup()
+            except PrivateError as e:
+                raise e
+            except Exception as e:
+                if not isinstance(e, ClientError):
+                    self.logger.exception(e)
+                # User may been private, attempt via Private API
+                # (You can check is_private, but there may be other reasons,
+                #  it is better to try through a Private API)
+                medias = self.user_medias_v1(user_id, amount)
         return medias
 
     def user_clips_paginated_v1(self, user_id: str, amount: int = 50, end_cursor: str = "") -> Tuple[List[Media], str]:
@@ -1707,10 +1849,18 @@ class MediaMixin:
         """
         amount = int(amount)
         user_id = int(user_id)
-        try:
-            medias, end_cursor = self.usertag_medias_paginated_gql(user_id, amount, end_cursor=end_cursor)
-        except ClientError:
-            medias, end_cursor = self.usertag_medias_paginated_v1(user_id, amount, end_cursor=end_cursor)
+        if self._has_private_auth():
+            try:
+                medias, end_cursor = self.usertag_medias_paginated_v1(user_id, amount, end_cursor=end_cursor)
+            except Exception as e:
+                if not isinstance(e, ClientError):
+                    self.logger.exception(e)
+                medias, end_cursor = self.usertag_medias_paginated_gql(user_id, amount, end_cursor=end_cursor)
+        else:
+            try:
+                medias, end_cursor = self.usertag_medias_paginated_gql(user_id, amount, end_cursor=end_cursor)
+            except ClientError:
+                medias, end_cursor = self.usertag_medias_paginated_v1(user_id, amount, end_cursor=end_cursor)
         return medias, end_cursor
 
     def usertag_medias(self, user_id: str, amount: int = 0) -> List[Media]:
@@ -1730,10 +1880,18 @@ class MediaMixin:
         """
         amount = int(amount)
         user_id = int(user_id)
-        try:
-            medias = self.usertag_medias_gql(user_id, amount)
-        except ClientError:
-            medias = self.usertag_medias_v1(user_id, amount)
+        if self._has_private_auth():
+            try:
+                medias = self.usertag_medias_v1(user_id, amount)
+            except Exception as e:
+                if not isinstance(e, ClientError):
+                    self.logger.exception(e)
+                medias = self.usertag_medias_gql(user_id, amount)
+        else:
+            try:
+                medias = self.usertag_medias_gql(user_id, amount)
+            except ClientError:
+                medias = self.usertag_medias_v1(user_id, amount)
         return medias
 
     def media_configure_to_cutout_sticker(
